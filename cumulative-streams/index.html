@@ -155,6 +155,7 @@
       <button class="alt small" id="tpl">Download template</button>
     </div>
     <div class="msg" id="loadMsg"></div>
+    <p class="hint">Optional: add a Color column of hex codes (like #E8591A) to give each line its own color. It's used every time you upload.</p>
     <div class="row" style="margin-top:12px">
       <label>Import from the Streams table maker:
         <select id="impKind"><option value="albums">Albums</option><option value="songs">Songs</option><option value="artists">Artists</option></select>
@@ -581,6 +582,16 @@ function parseCSV(text){
   return rows.filter(r=>r.some(x=>String(x).trim())).map(r=>{ const o={}; head.forEach((h,i)=>o[h]=r[i]); return o; });
 }
 const WHEN_COLS = ["month","week","week starting","day","date","period","year"];
+const COLOR_COLS = ["color","colour","hex","hex code","hex color","hex colour","hexcode","line color","line colour","color code"];
+// "#E8591A", "e8591a" and "#e51" all work; anything else is ignored. Excel can turn 001122 into the number 1122, so numbers are padded back.
+function parseHex(v){
+  if (v==null) return "";
+  let t = typeof v === "number" ? String(Math.trunc(v)).padStart(6,"0") : String(v).trim();
+  if (!t) return "";
+  t = t.replace(/^#/,"");
+  if (/^[0-9a-fA-F]{3}$/.test(t)) t = t.split("").map(c=>c+c).join("");
+  return /^[0-9a-fA-F]{6}$/.test(t) ? "#"+t.toLowerCase() : null;   // null = something was there but isn't a color
+}
 function objsToRows(objs){
   const out=[];
   objs.forEach(o=>{
@@ -590,11 +601,12 @@ function objsToRows(objs){
     const nameKey = col(["album","track","song","name","title","artist"]) ?? keys[1];
     const artistKey = col(["artist"]);
     const sKey = col(["streams","plays","listens"]) ?? keys[2];
+    const cKey = col(COLOR_COLS);
     const name = o[nameKey], rawS = o[sKey];
     if (!pm || name==null || String(name).trim()==="" || rawS==null || String(rawS).trim()==="") return;
     const streams = Number(String(rawS).replace(/,/g,""));
     if (!isFinite(streams)) return;
-    out.push({ day:pm.day, prec:pm.prec, name:String(name).trim(), artist: artistKey && artistKey!==nameKey ? String(o[artistKey]??"").trim() : "", streams });
+    out.push({ day:pm.day, prec:pm.prec, name:String(name).trim(), artist: artistKey && artistKey!==nameKey ? String(o[artistKey]??"").trim() : "", streams, color: cKey ? parseHex(o[cKey]) : "" });
   });
   // Albums from several artists in one file: keep them apart by prefixing the artist.
   const artists = new Set(out.map(r=>r.artist).filter(Boolean));
@@ -602,14 +614,22 @@ function objsToRows(objs){
   return out;
 }
 function applyRows(rows, replace){
-  const { grain, ws } = P.inferGrain(rows), order = [], vals = {};
+  const { grain, ws } = P.inferGrain(rows), order = [], vals = {}, colors = {};
+  let badColors = 0;
   rows.forEach(r=>{
     const n = safeName(r.name);
     if (!order.includes(n)) order.push(n);
+    if (r.color) { if (!has(colors, n)) colors[n] = r.color; } else if (r.color === null) badColors++;
     const m = (vals[n] ||= {}), k = P.key(grain, P.ordOfDay(grain, r.day, ws), ws);
     m[k] = (m[k]||0) + r.streams;
   });
-  return { err: mergeData(order, vals, replace, grain, ws), order, grain };
+  const err = mergeData(order, vals, replace, grain, ws);
+  let colored = 0;
+  if (!err) Object.keys(colors).forEach(n => {
+    const to = state.aliases && has(state.aliases, n) ? state.aliases[n] : n;   // a merged name keeps the color of the line it was merged into
+    (state.colors ||= {})[to] = colors[n]; colored++;
+  });
+  return { err, order, grain, colored, badColors };
 }
 $("file").addEventListener("change", e=>{
   const f = e.target.files[0]; if(!f) return;
@@ -627,10 +647,10 @@ $("file").addEventListener("change", e=>{
       if (!rows.length) throw new Error("no rows");
       const r = applyRows(rows, $("replace").checked);
       if (r.err){ msg.textContent = r.err; e.target.value = ""; return; }
-      msg.textContent = `Loaded ${rows.length} rows from ${f.name} as ${P.ADJ[r.grain]} data: ${r.order.slice(0,8).join(", ")}${r.order.length>8?", …":""}.`;
+      msg.textContent = `Loaded ${rows.length} rows from ${f.name} as ${P.ADJ[r.grain]} data: ${r.order.slice(0,8).join(", ")}${r.order.length>8?", …":""}.` + (r.colored ? ` Set ${r.colored} line color${r.colored===1?"":"s"} from the sheet.` : "") + (r.badColors ? ` Ignored ${r.badColors} color code${r.badColors===1?"":"s"} that ${r.badColors===1?"isn't":"aren't"} valid hex.` : "");
       $("grainMsg").textContent = ""; opts.titleDirty = false; refreshAll();
     }catch(err){
-      msg.textContent = "Couldn't read that file. It needs columns named Month, Name and Streams.";
+      msg.textContent = "Couldn't read that file. It needs columns named Month, Name and Streams (Color is optional).";
     }
     e.target.value = "";
   };
@@ -790,9 +810,10 @@ $("mergeGo").addEventListener("click", () => doMerge($("mergeFrom").value, $("me
 
 /* ---------------- export ---------------- */
 function longRows(){
-  const rows = [[P.CSVHEAD[state.grain],"Name","Streams"]], items = [];
+  const anyColor = state.order.some(n => customColor(n));
+  const rows = [[P.CSVHEAD[state.grain],"Name","Streams"].concat(anyColor ? ["Color"] : [])], items = [];
   state.order.forEach((n,idx)=>{ if (has(state.vals,n)) Object.keys(state.vals[n]).forEach(k=>{ const v = state.vals[n][k]; if (v!=null) items.push([k,idx,n,v]); }); });
-  items.sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:a[1]-b[1]).forEach(([k,,n,v])=>rows.push([csvKey(k), n, v]));
+  items.sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:a[1]-b[1]).forEach(([k,,n,v])=>rows.push([csvKey(k), n, v].concat(anyColor ? [customColor(n) || ""] : [])));
   return rows;
 }
 const toCSV = rows => rows.map(r=>r.map(c=>{ const s=String(c); return /[",\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s; }).join(",")).join("\n");
@@ -822,7 +843,7 @@ $("copyCsv").addEventListener("click", async ()=>{
 $("tpl").addEventListener("click", ()=>{
   const g = state.grain, head = P.CSVHEAD[g];
   const dates = { day:["2026-01-01","2026-01-02"], week:["2026-01-02","2026-01-09"], month:["2026-01-01","2026-02-01"], year:["2025","2026"] }[g];
-  const t = `${head},Name,Streams\n` + dates.map((d,i)=>`${d},First Album,${[9200,9800][i]}\n${d},Second Album,${[5100,4700][i]}`).join("\n") + "\n";
+  const t = `${head},Name,Streams,Color\n` + dates.map((d,i)=>`${d},First Album,${[9200,9800][i]},#E8591A\n${d},Second Album,${[5100,4700][i]},#14877F`).join("\n") + "\n";
   saveBlob(new Blob([t],{type:"text/csv"}),"cumulative-streams-template.csv");
 });
 
